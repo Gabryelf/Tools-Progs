@@ -1,0 +1,51 @@
+[Version]
+Signature="$Windows NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={22b31ccc-eb28-4966-8310-b9277dbb8b81}
+Provider=%Provider%
+CatalogFile=CameraFilter.cat
+DriverVer=12/11/2026,0.2.4.0
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Devices,NTamd64.10.0...19041
+
+[Devices.NTamd64.10.0...19041]
+%Device%=Probe,USB\VID_0C45&PID_64AB&MI_00
+
+[Probe.NT]
+CopyFiles=DriverFiles
+
+[Probe.NT.Services]
+AddService=VideoSwitcherCameraFrames,0,Service
+
+[Probe.NT.Filters]
+AddFilter=VideoSwitcherCameraFrames,0,UpperFilter
+
+[UpperFilter]
+FilterPosition=Upper
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\CameraFilter.sys
+
+[DestinationDirs]
+DriverFiles=13
+
+[DriverFiles]
+CameraFilter.sys
+
+[SourceDisksNames]
+1=%Disk%
+
+[SourceDisksFiles]
+CameraFilter.sys=1
+
+[Strings]
+Provider="Video Switcher"
+Device="Video Switcher Physical Camera Filter"
+Disk="Video Switcher Physical Camera Filter"

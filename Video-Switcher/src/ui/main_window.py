@@ -6,24 +6,17 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from src import VERSION
-from src.core.framing import Framing, center_framing, clamp, fit_framing
-from src.core.video_engine import CAMERA, FPS, HEIGHT, NO_SOURCE, WIDTH, Playback, Settings, VideoEngine
+from src.core.framing import OUTPUT_SIZES, Framing, center_framing, clamp, fit_framing, parse_output_ratio
+from src.core.video_engine import CAMERA, FPS, NO_SOURCE, Playback, Settings, VideoEngine
 from src.services.hotkeys import GlobalHotkeys
-from src.services.preferences import read_preferences
+from src.services.preferences import read_preferences, save_preferences
 from src.services.workspace import read_workspace, save_workspace
 from src.ui.controls import FramingControls, Transport
 from src.ui.docks import ScrollArea, SourceRow
 from src.ui.preview import Preview
 from src.ui.settings_window import SettingsWindow
 
-BACKGROUND = "#17181c"
-SURFACE = "#25262b"
-CONTROL = "#373940"
-TEXT = "#f3f3f3"
-MUTED = "#bcbcbc"
-ACCENT = "#85adff"
-ERROR = "#ffad9f"
-SCREEN = "#101010"
+from src.ui.theme import ACCENT, ACCENT_HOVER, BACKGROUND, CONTROL, ERROR, HOVER, MUTED, SCREEN, SURFACE, TEXT, dark_titlebar
 
 
 class VideoSwitcherApp:
@@ -35,18 +28,23 @@ class VideoSwitcherApp:
         root.configure(background=BACKGROUND)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        self.engine = VideoEngine()
         self.preferences = read_preferences()
+        self.output_ratio = tk.StringVar(value=self.preferences.output_format)
+        self.output_size = parse_output_ratio(self.preferences.output_format)[1]
+        self.ratio_status = tk.StringVar()
         self.hotkeys = GlobalHotkeys()
         self.settings_dialog = None
-        self.preview = False
         self.stream = self.stream_count = 0
         self.stream_error = ""
         workspace = read_workspace()
+        self.engine = VideoEngine(workspace.camera_id)
         self.paths = list(workspace.paths)
+        self.video_names = list(workspace.names)
         self.playback = [Playback() for _ in self.paths]
         self.video_frames = list(workspace.videos)
         self.camera_frame = workspace.camera
+        self.camera_id = tk.StringVar(value=workspace.camera_id)
+        self.camera_choice = tk.StringVar()
         self.save_id = None
         self.workspace_status = tk.StringVar()
         self.hotkeys.configure(self.active_hotkeys())
@@ -61,6 +59,7 @@ class VideoSwitcherApp:
         self.controls.set_value(self.camera_frame)
         self.update_settings()
         self.tick()
+        dark_titlebar(root)
 
     def configure_styles(self):
         style = ttk.Style(self.root)
@@ -78,34 +77,47 @@ class VideoSwitcherApp:
         style.configure("Live.TLabel", background=SURFACE, foreground=ACCENT)
         style.configure("Error.TLabel", background=SURFACE, foreground=ERROR)
         style.configure("SettingsError.TLabel", background=BACKGROUND, foreground=ERROR)
-        style.configure("TButton", background=CONTROL, borderwidth=0, padding=(11, 7))
+        style.configure("TButton", background=CONTROL, bordercolor=CONTROL, lightcolor=CONTROL,
+                        darkcolor=CONTROL, borderwidth=0, focusthickness=0, padding=(11, 7))
+        style.map("TButton", background=[("disabled", SURFACE), ("pressed", BACKGROUND), ("active", HOVER)],
+                  bordercolor=[("focus", ACCENT_HOVER)])
         style.configure("Compact.TButton", padding=(7, 4))
-        style.configure("Source.TFrame", background="#30323a")
-        style.configure("SourceTitle.TLabel", background="#30323a", font=("Segoe UI Semibold", 10))
-        style.configure("SourceDetail.TLabel", background="#30323a", foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("Source.TFrame", background=SURFACE)
+        style.configure("SourceTitle.TLabel", background=SURFACE, font=("Segoe UI Semibold", 10))
+        style.configure("SourceDetail.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 9))
         indicators = {"Off": ("#41434b", TEXT), "Loading": ("#2c5082", TEXT),
                       "Active": ("#207650", "#ffffff"), "Paused": ("#8a651f", "#ffffff"),
                       "Error": ("#7b373c", "#ffffff")}
         for state, (background, foreground) in indicators.items():
             name = f"{state}.Source.TButton"
             style.configure(name, background=background, foreground=foreground, padding=(0, 2))
-            style.map(name, background=[("disabled", "#282a30"), ("active", background)])
-        style.configure("Accent.TButton", background=ACCENT, foreground=SCREEN, font=("Segoe UI Semibold", 10))
-        style.map("TButton", background=[("disabled", SURFACE), ("active", "#484848")])
-        style.map("Accent.TButton", background=[("disabled", CONTROL), ("active", "#a6c4ff")])
+            style.map(name, background=[("disabled", SURFACE), ("active", background)])
+        style.configure("Accent.TButton", background=ACCENT, foreground=TEXT, font=("Segoe UI Semibold", 10))
+        style.map("Accent.TButton", background=[("disabled", CONTROL), ("active", ACCENT_HOVER)])
         style.configure("TRadiobutton", background=SURFACE, indicatorbackground=CONTROL, padding=(2, 4))
         style.configure("TCheckbutton", background=SURFACE, indicatorbackground=CONTROL, padding=2)
         for name in ("TRadiobutton", "TCheckbutton"):
             style.map(name, background=[("active", CONTROL)], indicatorcolor=[("selected", ACCENT)])
-        style.configure("TScale", background=ACCENT, troughcolor=CONTROL, borderwidth=0,
-                        bordercolor=SURFACE, darkcolor=CONTROL, lightcolor=CONTROL)
-        style.configure("TEntry", fieldbackground=CONTROL, insertcolor=TEXT)
-        style.map("TCombobox", fieldbackground=[("readonly", CONTROL)], foreground=[("readonly", TEXT)])
+        style.configure("TEntry", background=CONTROL, fieldbackground=BACKGROUND, insertcolor=TEXT,
+                        bordercolor=CONTROL, lightcolor=CONTROL, darkcolor=CONTROL, padding=4)
+        style.map("TEntry", fieldbackground=[("readonly", BACKGROUND)], bordercolor=[("focus", ACCENT)])
+        for name in ("TCombobox", "TMenubutton"):
+            style.configure(name, background=CONTROL, fieldbackground=BACKGROUND, foreground=TEXT,
+                            bordercolor=CONTROL, lightcolor=CONTROL, darkcolor=CONTROL,
+                            arrowcolor=TEXT, padding=(8, 4))
+            style.map(name, background=[("pressed", ACCENT), ("active", HOVER)],
+                      fieldbackground=[("readonly", BACKGROUND)], bordercolor=[("focus", ACCENT)])
         self.root.option_add("*TCombobox*Listbox.background", SURFACE)
         self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
-        style.configure("TNotebook", background=SURFACE, borderwidth=0)
-        style.configure("TNotebook.Tab", background=CONTROL, padding=(12, 6))
-        style.map("TNotebook.Tab", foreground=[("selected", SCREEN)], background=[("selected", ACCENT)])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        style.layout("Dock.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"sticky": "ns"}),
+            ]}),
+        ])
+        style.configure("Dock.Vertical.TScrollbar", background=CONTROL, troughcolor=SURFACE,
+                        bordercolor=SURFACE, lightcolor=CONTROL, darkcolor=CONTROL, width=12, gripcount=0)
+        style.map("Dock.Vertical.TScrollbar", background=[("pressed", ACCENT), ("active", HOVER)])
 
     def build(self):
         layout = ttk.Frame(self.root, padding=(8, 4, 8, 8))
@@ -116,8 +128,16 @@ class VideoSwitcherApp:
         header = ttk.Frame(layout)
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         ttk.Label(header, text="Video Switcher", style="Title.TLabel").pack(side="left", padx=4)
-        ttk.Label(header, text=f"Выходной кадр   {WIDTH} × {HEIGHT}   ·   {FPS} кадр/с",
-                  style="Muted.TLabel").pack(side="right", padx=8)
+        ratio_box = ttk.Combobox(header, textvariable=self.output_ratio, values=tuple(OUTPUT_SIZES), width=7)
+        ratio_box.pack(side="left", padx=(8, 4))
+        self.ratio_box = ratio_box
+        for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
+            ratio_box.bind(event, self.apply_output_ratio)
+        self.framing_info = ttk.Button(header, text="ⓘ", width=3, style="Compact.TButton", command=self.show_framing_help)
+        self.framing_info.pack(side="left")
+        ttk.Label(header, textvariable=self.ratio_status, style="SettingsError.TLabel").pack(side="left", padx=8)
+        self.output_label = ttk.Label(header, style="Muted.TLabel")
+        self.output_label.pack(side="right", padx=8)
 
         preview_card = ttk.Frame(layout, padding=7, style="Card.TFrame")
         preview_card.grid(row=1, column=1, sticky="nsew")
@@ -131,28 +151,23 @@ class VideoSwitcherApp:
         self.canvas.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(5, 6))
         tools = ttk.Frame(preview_card, style="Card.TFrame")
         tools.grid(row=2, column=0, columnspan=2, sticky="ew")
-        ttk.Button(tools, text="−", width=2, style="Compact.TButton",
-                   command=lambda: self.canvas.zoom_by(1 / 1.16)).pack(side="left", padx=(0, 3))
-        ttk.Button(tools, text="+", width=2, style="Compact.TButton",
-                   command=lambda: self.canvas.zoom_by(1.16)).pack(side="left", padx=(0, 3))
-        ttk.Button(tools, text="Сбросить вид", style="Compact.TButton",
-                   command=self.canvas.reset_view).pack(side="left", padx=(0, 6))
         transform_button = ttk.Menubutton(tools, text="Трансформация")
         transform_button.pack(side="left")
         self.transforms = tk.Menu(transform_button, tearoff=False, background=CONTROL, foreground=TEXT,
                                   activebackground="#3d5f9a", activeforeground=TEXT)
         for label, mode, shortcut in (
-            ("Вписать в кадр", "fit", "Shift+A"), ("Заполнить кадр", "cover", "Alt+A"),
-            ("Растянуть до границ", "stretch", ""), ("По центру", "center", ""),
+            ("Вписать с сохранением пропорций", "fit", ""), ("Заполнить кадр", "cover", "Alt+A"),
+            ("Подогнать под рамку", "stretch", "Shift+A"), ("По центру", "center", ""),
             ("Сбросить трансформацию", "reset", ""),
         ):
             self.transforms.add_command(label=label, accelerator=shortcut,
                                         command=lambda action=mode: self.apply_transform(action))
         transform_button.configure(menu=self.transforms)
         self.canvas.bind("<Button-3>", lambda event: self.transforms.tk_popup(event.x_root, event.y_root))
-        for modifier, mode in (("Shift", "fit"), ("Alt", "cover")):
+        for modifier, mode in (("Shift", "stretch"), ("Alt", "cover")):
             self.root.bind(f"<{modifier}-KeyPress>", lambda event, action=mode:
-                           self.apply_transform(action) if event.keycode == 65 else None)
+                           self.apply_transform(action)
+                           if event.keycode == 65 and not isinstance(event.widget, ttk.Entry) else None)
         self.transport = Transport(preview_card, self.toggle_pause, self.step_frame, self.seek)
         self.transport.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 0))
 
@@ -189,37 +204,111 @@ class VideoSwitcherApp:
         footer.columnconfigure(0, weight=1)
         self.status_label = ttk.Label(footer, textvariable=self.status, style="Status.TLabel", wraplength=480)
         self.status_label.grid(row=0, column=0, sticky="w")
-        ttk.Label(footer, text="Unity Video Capture", style="Output.TLabel").grid(row=1, column=0, sticky="w")
-        self.preview_button = ttk.Button(footer, text="Открыть предпросмотр", command=self.toggle_preview)
-        self.preview_button.grid(row=0, column=1, rowspan=2, padx=(8, 6))
+        ttk.Label(footer, text="Integrated Camera", style="Output.TLabel").grid(row=1, column=0, sticky="w")
         self.stream_button = ttk.Button(
             footer, text="Запустить трансляцию", style="Accent.TButton", command=self.toggle_stream
         )
-        self.stream_button.grid(row=0, column=2, rowspan=2)
+        self.stream_button.grid(row=0, column=1, rowspan=2)
         ttk.Button(footer, text="Настройки", command=self.open_settings).grid(
-            row=0, column=3, rowspan=2, padx=(6, 0)
+            row=0, column=2, rowspan=2, padx=(6, 0)
         )
-        self.hotkey_status = tk.StringVar()
-        for row, variable in enumerate((self.hotkey_status, self.workspace_status), 2):
-            ttk.Label(footer, textvariable=variable, style="Error.TLabel", wraplength=480).grid(
-                row=row, column=0, columnspan=4, sticky="w"
-            )
+        ttk.Label(footer, textvariable=self.workspace_status, style="Error.TLabel", wraplength=480).grid(
+            row=2, column=0, columnspan=3, sticky="w"
+        )
+
+    def apply_output_ratio(self, _event=None):
+        try:
+            ratio, size = parse_output_ratio(self.output_ratio.get())
+            if ratio != self.preferences.output_format:
+                updated = replace(self.preferences, output_format=ratio)
+                save_preferences(updated)
+                self.preferences, self.output_size = updated, size
+                self.update_settings()
+        except ValueError as error:
+            self.ratio_status.set(str(error))
+        except OSError:
+            self.ratio_status.set("Не удалось сохранить соотношение сторон.")
+        else:
+            self.ratio_status.set("")
+        self.output_ratio.set(self.preferences.output_format)
+
+    def show_framing_help(self):
+        if not hasattr(self, "framing_menu"):
+            self.framing_menu = tk.Menu(self.framing_info, tearoff=False, background=CONTROL, disabledforeground=TEXT)
+            for label in (
+                "Уголок · изменить размер с сохранением пропорций",
+                "Shift + перетаскивание · растянуть по ширине или высоте",
+                "Alt + перетаскивание · обрезать край",
+                "Ctrl + перетаскивание · отключить привязку",
+                "Shift+A · сбросить обрезку и заполнить весь кадр",
+            ):
+                self.framing_menu.add_command(label=label, state="disabled")
+        try:
+            self.framing_menu.tk_popup(self.framing_info.winfo_rootx(),
+                                      self.framing_info.winfo_rooty() + self.framing_info.winfo_height())
+        finally:
+            self.framing_menu.grab_release()
 
     def add_source_row(self, slot):
         body = self.source_list.body
         if slot == CAMERA:
             row = SourceRow(body, "Веб-камера", lambda: self.activate(CAMERA))
+            row.subtitle.grid_remove()
+            row.title.grid_configure(rowspan=2, pady=8)
+            self.camera_button = ttk.Menubutton(row, text="Поиск камеры…", width=20)
+            self.camera_button.grid(row=0, column=2, rowspan=2, sticky="e")
+            self.camera_menu = tk.Menu(self.camera_button, tearoff=False, postcommand=self.refresh_camera_menu,
+                                       background=CONTROL, foreground=TEXT,
+                                       activebackground=ACCENT, activeforeground=TEXT, borderwidth=0)
+            self.camera_button.configure(menu=self.camera_menu)
         else:
-            row = SourceRow(body, f"Видео {slot + 1}", lambda: self.activate(slot),
-                            lambda: self.load_file(slot), lambda: self.remove_video(slot))
+            row = SourceRow(body, self.video_title(slot), lambda: self.press_video(slot),
+                            lambda: self.load_file(slot), lambda: self.remove_video(slot),
+                            rename=lambda name: self.rename_video(slot, name))
             row.set_file(self.paths[slot])
         row.grid(row=slot + 1, column=0, sticky="ew", padx=(0, 3), pady=(0, 4))
         self.source_rows[slot] = row
         self.source_list.follow(row)
 
+    def refresh_camera_menu(self):
+        menu = self.camera_menu
+        menu.delete(0, "end")
+        cameras = self.engine.webcam.snapshot().devices
+        if not cameras:
+            menu.add_command(label="Веб-камеры не найдены", state="disabled")
+        counts = {}
+        for key, name in cameras:
+            counts[name] = counts.get(name, 0) + 1
+            label = name if counts[name] == 1 else f"{name} ({counts[name]})"
+            menu.add_radiobutton(label=label, value=key, variable=self.camera_choice,
+                                 command=self.choose_camera)
+
+    def choose_camera(self):
+        self.camera_id.set(self.camera_choice.get())
+        self.activate(CAMERA)
+        self.save_sources()
+
+    def press_video(self, slot):
+        if self.source.get() == slot and self.playing_result() is not None:
+            self.toggle_pause()
+        else:
+            self.activate(slot)
+
+    def video_title(self, slot):
+        return self.video_names[slot] or f"Видео {slot + 1}"
+
+    def rename_video(self, slot, name):
+        if name == self.video_title(slot):
+            return
+        self.video_names[slot] = name
+        self.source_rows[slot].set_title(self.video_title(slot))
+        self.update_settings()
+        self.save_sources()
+
     def add_video(self):
         slot = len(self.paths)
         self.paths.append("")
+        self.video_names.append("")
         self.playback.append(Playback())
         self.video_frames.append(Framing())
         self.add_source_row(slot)
@@ -229,6 +318,7 @@ class VideoSwitcherApp:
 
     def remove_video(self, slot):
         self.paths[slot] = None
+        self.video_names[slot] = ""
         self.video_frames[slot] = Framing()
         self.playback[slot] = Playback()
         self.source_rows.pop(slot).destroy()
@@ -257,14 +347,15 @@ class VideoSwitcherApp:
     def activate(self, slot):
         if slot == CAMERA or (slot < len(self.paths) and self.paths[slot]):
             self.source.set(slot)
-            if not self.stream:
-                self.preview = True
             self.select_source()
 
     def select_source(self):
         source = self.source.get()
         if source != self.settings.source:
             self.transport.dragging = False
+            previous = self.settings.source
+            if previous >= 0:
+                self.playback[previous] = replace(self.playback[previous], scrubbing=False)
             if source >= 0:
                 self.controls.set_value(self.video_frames[source])
                 self.playback[source] = replace(self.playback[source], paused=False)
@@ -279,13 +370,16 @@ class VideoSwitcherApp:
     def update_settings(self):
         self.settings = Settings(
             source=self.source.get(), paths=tuple(path or "" for path in self.paths), camera=self.camera_frame,
-            videos=tuple(self.video_frames), preview=self.preview, stream=self.stream,
-            playback=tuple(replace(state, restart=self.preferences.restart(slot))
-                           for slot, state in enumerate(self.playback)),
+            videos=tuple(self.video_frames), preview=True, stream=self.stream,
+            camera_id=self.camera_id.get(), output_size=self.output_size,
+            playback=tuple(replace(state, restart=self.preferences.mode == "restart")
+                           for state in self.playback),
         )
         self.engine.configure(self.settings)
+        width, height = self.settings.output_size
+        self.output_label.configure(text=f"Выходной кадр   {width} × {height}   ·   {FPS} кадр/с")
         source, path = self.settings.source_key
-        filename = Path(path).name
+        filename = Path(path).name if source >= 0 else ""
         if len(filename) > 46:
             filename = filename[:42] + "…"
         if source == CAMERA:
@@ -293,7 +387,7 @@ class VideoSwitcherApp:
         elif source == NO_SOURCE:
             title = "Источник не выбран"
         else:
-            title = f"Видео {source + 1}  ·  {filename}"
+            title = f"{self.video_title(source)}  ·  {filename}"
         self.source_status.set(title)
 
     def framing_changed(self):
@@ -312,7 +406,7 @@ class VideoSwitcherApp:
             self.root.after_cancel(self.save_id)
             self.save_id = None
         try:
-            save_workspace(self.paths, self.camera_frame, self.video_frames)
+            save_workspace(self.paths, self.camera_frame, self.video_frames, self.camera_id.get(), self.video_names)
             self.workspace_status.set("")
         except OSError:
             self.workspace_status.set("Не удалось сохранить список источников и кадрирование.")
@@ -335,9 +429,9 @@ class VideoSwitcherApp:
         if action == "reset":
             self.controls.reset()
         elif result.source_key == self.settings.source_key and result.shape:
-            transform = center_framing(result.shape, current) if action == "center" else fit_framing(
-                result.shape, current, action
-            )
+            size = self.settings.output_size
+            transform = (center_framing(result.shape, current, size) if action == "center"
+                         else fit_framing(result.shape, current, action, size))
             self.apply_preview_framing(result.source_key, transform)
         return "break"
 
@@ -346,7 +440,7 @@ class VideoSwitcherApp:
             self.settings_dialog.lift()
             return
         self.hotkeys.configure({})
-        slots = tuple(slot for slot, path in enumerate(self.paths) if path is not None)
+        slots = {slot: self.video_title(slot) for slot, path in enumerate(self.paths) if path is not None}
         self.settings_dialog = SettingsWindow(self.root, self.preferences, self.settings_closed, slots)
 
     def settings_closed(self, preferences):
@@ -359,25 +453,31 @@ class VideoSwitcherApp:
     def receive_hotkeys(self):
         while True:
             try:
-                kind, value = self.hotkeys.events.get_nowait()
+                action = self.hotkeys.events.get_nowait()
             except queue.Empty:
                 return
-            if kind == "registration":
-                self.hotkey_status.set("Windows не смогла назначить: " + ", ".join(value) if value else "")
-            elif self.settings_dialog is None:
-                if value == "stream":
-                    self.toggle_stream()
-                elif value == "pause":
-                    self.toggle_pause()
-                else:
-                    slot = CAMERA if value == "camera" else int(value[5:]) - 1
-                    self.activate(slot)
+            if self.settings_dialog is not None or isinstance(self.root.focus_get(), ttk.Entry):
+                continue
+            if action == "stream":
+                self.toggle_stream()
+            elif action == "pause":
+                self.toggle_pause()
+            elif action == "camera":
+                self.activate(CAMERA)
+            elif action == "cycle":
+                slots = [CAMERA, *(slot for slot, path in enumerate(self.paths) if path)]
+                current = self.source.get()
+                next_index = slots.index(current) + 1 if current in slots else 0
+                self.activate(slots[next_index % len(slots)])
+            elif action.startswith("video"):
+                slot = int(action[5:]) - 1
+                self.activate(CAMERA if self.source.get() == slot else slot)
 
     def playing_result(self):
         result = self.engine.result()
-        if (self.preview or self.stream) and self.source.get() >= 0:
-            if result.source_key == self.settings.source_key and result.media_fps and result.frame is not None:
-                return result
+        if (self.settings.source >= 0 and result.source_key == self.settings.source_key
+                and result.media_fps and result.frame is not None):
+            return result
         return None
 
     def toggle_pause(self):
@@ -386,14 +486,16 @@ class VideoSwitcherApp:
             self.playback[slot] = replace(self.playback[slot], paused=not self.playback[slot].paused)
             self.update_settings()
 
-    def seek(self, frame, pause=False):
+    def seek(self, frame, pause=False, *, scrubbing=False):
         result = self.playing_result()
         if result is not None and result.total_frames > 1:
             slot = self.source.get()
             state = self.playback[slot]
             frame = clamp(frame, 0, result.total_frames - 1)
+            if state.scrubbing and scrubbing and state.seek_frame == frame:
+                return
             self.playback[slot] = replace(state, seek_id=state.seek_id + 1, seek_frame=frame,
-                                          paused=pause or state.paused)
+                                          paused=pause or state.paused, scrubbing=scrubbing)
             self.transport.position.set(frame)
             self.update_settings()
 
@@ -404,10 +506,6 @@ class VideoSwitcherApp:
             position = state.seek_frame if state.seek_id > result.seek_id else result.position
             self.seek(position + direction, pause=True)
         return "break"
-
-    def toggle_preview(self):
-        self.preview = not self.preview
-        self.update_settings()
 
     def toggle_stream(self):
         self.stream_error = ""
@@ -424,55 +522,71 @@ class VideoSwitcherApp:
         if not self.engine.thread.is_alive():
             self.status.set("Захват остановлен из-за ошибки. Перезапустите приложение.")
             self.status_label.configure(style="Error.TLabel")
-            self.preview_button.state(["disabled"])
             self.stream_button.state(["disabled"])
             self.canvas.show(None, "Захват остановлен")
             self.transport.render(result, False, False, False)
             return
-        if self.stream and result.stream == self.stream and result.stream_error:
+        if (self.stream and result.stream == self.stream and result.stream_error
+                and result.output_size == self.settings.output_size):
             self.stream_error = result.stream_error
             self.stream = 0
             self.update_settings()
         streaming = bool(self.stream and result.stream == self.stream)
         if self.stream_error:
             status, style = self.stream_error, "Error.TLabel"
-        elif streaming:
+        elif streaming and result.stream_ready:
             status, style = "Трансляция активна", "Live.TLabel"
+        elif streaming:
+            status, style = "Ожидание захвата Integrated Camera…", "Status.TLabel"
         elif self.stream:
-            status, style = "Подключение к Unity Video Capture…", "Status.TLabel"
+            status, style = "Подключение к Integrated Camera…", "Status.TLabel"
         else:
             status, style = "Трансляция выключена", "Status.TLabel"
         self.status.set(status)
         self.status_label.configure(style=style)
         self.stream_button.configure(text="Остановить трансляцию" if self.stream else "Запустить трансляцию")
-        self.preview_button.configure(text="Закрыть предпросмотр" if self.preview else "Открыть предпросмотр")
-        self.preview_button.state(["disabled"] if self.stream else ["!disabled"])
 
-        if self.preview or self.stream:
-            if result.source_key == self.settings.source_key and result.frame is not None:
-                slot = self.settings.source
-                framing = self.settings.camera if slot == CAMERA else self.settings.videos[slot]
-                self.canvas.show(result.frame, "", result.shape, framing, self.edit_enabled.get(),
-                                 result.source_key, result.raw_frame)
-            else:
-                message = result.source_error if result.source_key == self.settings.source_key else ""
-                self.canvas.show(None, message or "Подключение к источнику…")
-        else:
-            self.canvas.show(None, "Откройте предпросмотр или запустите трансляцию")
+        output_size = self.settings.output_size
         slot = self.settings.source
+        matching_source = result.source_key == self.settings.source_key
+        has_frame = matching_source and result.output_size == output_size and result.frame is not None
+        if has_frame:
+            framing = self.settings.camera if slot == CAMERA else self.settings.videos[slot]
+            self.canvas.show(result.frame, "", result.shape, framing, self.edit_enabled.get(),
+                             result.source_key, result.raw_frame, output_size=output_size)
+        else:
+            message = result.source_error if matching_source else ""
+            if slot == NO_SOURCE:
+                message = "Выберите источник."
+            self.canvas.show(None, message or "Подключение к источнику…", output_size=output_size)
+
         if slot < 0:
             self.transport.grid_remove()
         else:
             self.transport.grid()
             playback = self.playback[slot]
-            ready = result.source_key == self.settings.source_key and result.media_fps and result.frame is not None
-            self.transport.render(result, bool(ready and (self.preview or self.stream)), playback.paused,
-                                  bool(ready and playback.seek_id > result.seek_id))
+            ready = has_frame and bool(result.media_fps)
+            self.transport.render(result, ready, playback.paused, ready and playback.seek_id > result.seek_id)
+        camera = self.engine.webcam.snapshot()
+        devices = dict(camera.devices)
+        selected = self.camera_id.get()
+        if camera.requested_id == selected and camera.active_id:
+            selected, name = camera.active_id, camera.name
+        elif selected in devices:
+            name = devices[selected]
+        else:
+            selected, name = next(iter(camera.devices), ("", "Веб-камера не найдена"))
+        label = name if len(name) <= 23 else name[:22] + "…"
+        if self.camera_choice.get() != selected:
+            self.camera_choice.set(selected)
+        if self.camera_button.cget("text") != label:
+            self.camera_button.configure(text=label)
+
         for choice, row in self.source_rows.items():
             indicator = "Off"
-            if choice == slot and (self.preview or self.stream):
-                if result.source_key != self.settings.source_key or result.frame is None:
-                    indicator = "Error" if result.source_key == self.settings.source_key and result.source_error else "Loading"
+            if choice == slot:
+                if not has_frame:
+                    indicator = "Error" if matching_source and result.source_error else "Loading"
                 else:
                     indicator = "Paused" if slot >= 0 and self.playback[slot].paused else "Active"
             row.set_activity(indicator)
@@ -489,7 +603,7 @@ class VideoSwitcherApp:
         deadline = time.monotonic() + 2.0
 
         def finish():
-            if self.engine.thread.is_alive() and time.monotonic() < deadline:
+            if (self.engine.thread.is_alive() or self.engine.webcam.thread.is_alive()) and time.monotonic() < deadline:
                 self.root.after(30, finish)
             else:
                 self.root.destroy()

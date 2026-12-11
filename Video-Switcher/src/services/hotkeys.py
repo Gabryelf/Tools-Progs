@@ -1,32 +1,62 @@
 import ctypes
 import queue
 import threading
-from ctypes import wintypes
 
-MODIFIERS = {"Alt": 0x1, "Ctrl": 0x2, "Shift": 0x4, "Win": 0x8}
+MODIFIERS = {"Ctrl": (0xA2, 0xA3), "Alt": (0xA4, 0xA5), "Shift": (0xA0, 0xA1), "Win": (0x5B, 0x5C)}
 KEYS = {character: ord(character) for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}
 KEYS.update({f"F{index}": 0x6F + index for index in range(1, 25)})
-KEYS.update(Space=0x20, Left=0x25, Up=0x26, Right=0x27, Down=0x28, Home=0x24, End=0x23)
-DEFAULT_KEYS = dict(zip(("camera", "video1", "video2", "video3", "pause", "stream"),
-                        (f"Ctrl+Shift+F{i}" for i in range(1, 7))))
+KEYS.update({f"Num{index}": 0x60 + index for index in range(10)})
+KEYS.update(
+    Backspace=0x08, Tab=0x09, Enter=0x0D, Pause=0x13, CapsLock=0x14, Escape=0x1B,
+    Space=0x20, PageUp=0x21, PageDown=0x22, End=0x23, Home=0x24, Left=0x25, Up=0x26,
+    Right=0x27, Down=0x28, PrintScreen=0x2C, Insert=0x2D, Delete=0x2E, Menu=0x5D,
+    NumMul=0x6A, NumAdd=0x6B, NumSub=0x6D, NumDecimal=0x6E, NumDiv=0x6F,
+    NumLock=0x90, ScrollLock=0x91, Semicolon=0xBA, Equals=0xBB, Comma=0xBC, Minus=0xBD,
+    Period=0xBE, Slash=0xBF, Backtick=0xC0, LeftBracket=0xDB, Backslash=0xDC,
+    RightBracket=0xDD, Quote=0xDE, OEM102=0xE2,
+)
+KEY_NAMES = {code: name for name, code in KEYS.items()}
+KEY_NAMES.update({code: name for name, codes in MODIFIERS.items() for code in codes})
+KEY_NAMES.update({0x10: "Shift", 0x11: "Ctrl", 0x12: "Alt"})
+HOTKEY_NAMES = {name.casefold(): name for name in (*MODIFIERS, *KEYS)}
+DEFAULT_KEYS = dict(zip(("camera", "video1", "video2", "video3", "pause", "stream", "cycle"),
+                        (f"Ctrl+Shift+F{i}" for i in range(1, 8))))
 
 
 def parse_hotkey(text):
     if not text.strip():
-        return "", 0, 0
-    parts = [part.strip().casefold() for part in text.split("+")]
-    keys = [name for name in KEYS if name.casefold() == parts[-1]]
-    modifiers = [name for name in MODIFIERS if name.casefold() in parts[:-1]]
-    if not keys or len(modifiers) != len(parts) - 1 or (not modifiers and not keys[0].startswith("F")):
-        raise ValueError(f"Недопустимая комбинация «{text}». Пример: Ctrl+Shift+F1.")
-    if keys[0] == "F12":
-        raise ValueError("Windows резервирует F12. Выберите другую клавишу.")
-    ordered = [name for name in ("Ctrl", "Alt", "Shift", "Win") if name in modifiers]
-    return "+".join([*ordered, keys[0]]), sum(MODIFIERS[name] for name in modifiers), KEYS[keys[0]]
+        return "", frozenset()
+    parts = [HOTKEY_NAMES.get(part.strip().casefold()) for part in text.split("+")]
+    if None in parts or len(set(parts)) != len(parts):
+        raise ValueError(f"Недопустимое сочетание «{text}».")
+    ordered = [name for name in MODIFIERS if name in parts]
+    ordered.extend(sorted(name for name in parts if name in KEYS))
+    return "+".join(ordered), frozenset(parts)
+
+
+class HotkeyMatcher:
+    """Fire once on release so a longer chord can extend an already held key."""
+
+    def __init__(self, bindings, held):
+        self.bindings = bindings
+        self.held = held
+        self.pending = set()
+
+    def update(self, held):
+        pressed, released = held - self.held, self.held - held
+        self.held = held
+        new = {chord for chord in self.bindings if pressed & chord and chord <= held
+               and (held & MODIFIERS.keys()) == (chord & MODIFIERS.keys())}
+        pending = self.pending | new
+        pending = {chord for chord in pending if not ((held & MODIFIERS.keys()) - chord)
+                   and not any(chord < other for other in new)}
+        fired = [self.bindings[chord] for chord in self.bindings if chord in pending and chord & released]
+        self.pending = {chord for chord in pending if chord <= held}
+        return fired
 
 
 class GlobalHotkeys:
-    """Keep window-independent hotkeys on their own Windows message queue."""
+    """Poll the bound keys and modifier state without intercepting typing in other apps."""
 
     def __init__(self):
         self.commands = queue.SimpleQueue()
@@ -41,38 +71,32 @@ class GlobalHotkeys:
         self.commands.put(None)
 
     def _listen(self):
-        user32 = ctypes.windll.user32
-        registered = {}
-        message = wintypes.MSG()
-        wm_hotkey = 0x0312
-        try:
-            while True:
-                try:
-                    keys = self.commands.get(timeout=0.025)
-                except queue.Empty:
-                    keys = ...
-                if keys is None:
-                    return
-                if keys is not ...:
-                    for index in registered:
-                        user32.UnregisterHotKey(None, index)
-                    registered.clear()
-                    while user32.PeekMessageW(ctypes.byref(message), None, wm_hotkey, wm_hotkey, 1):
-                        pass
-                    failures = []
-                    for index, (action, text) in enumerate(keys.items(), 1):
-                        display, modifiers, key = parse_hotkey(text)
-                        if not key:
-                            continue
-                        if user32.RegisterHotKey(None, index, modifiers | 0x4000, key):
-                            registered[index] = action
-                        else:
-                            failures.append(display)
-                    self.events.put(("registration", failures))
-                while user32.PeekMessageW(ctypes.byref(message), None, wm_hotkey, wm_hotkey, 1):
-                    action = registered.get(message.wParam)
-                    if action:
-                        self.events.put(("action", action))
-        finally:
-            for index in registered:
-                user32.UnregisterHotKey(None, index)
+        key_state = ctypes.windll.user32.GetAsyncKeyState
+        key_state.argtypes = (ctypes.c_int,)
+        key_state.restype = ctypes.c_short
+        watched = {}
+        matcher = HotkeyMatcher({}, set())
+
+        def held():
+            return {name for name, codes in watched.items() if any(key_state(code) & 0x8000 for code in codes)}
+
+        while True:
+            try:
+                keys = self.commands.get(timeout=0.012)
+            except queue.Empty:
+                keys = ...
+            if keys is None:
+                return
+            if keys is not ...:
+                bindings = {}
+                watched = {}
+                for action, text in keys.items():
+                    _, chord = parse_hotkey(text)
+                    if chord:
+                        bindings[chord] = action
+                        watched.update({name: (KEYS[name],) for name in chord if name in KEYS})
+                if bindings:
+                    watched.update(MODIFIERS)
+                matcher = HotkeyMatcher(bindings, held())
+            for action in matcher.update(held()):
+                self.events.put(action)

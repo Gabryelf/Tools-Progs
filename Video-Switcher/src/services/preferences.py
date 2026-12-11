@@ -4,21 +4,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from src.core.framing import DEFAULT_OUTPUT_FORMAT, parse_output_ratio
 from src.services.hotkeys import DEFAULT_KEYS, parse_hotkey
 
 MODE_LABELS = {"restart": "С начала", "resume": "Запоминать позицию"}
-INHERIT_LABEL = "Как в общих настройках"
 
 
 @dataclass
 class Preferences:
     mode: str = "restart"
-    overrides: tuple[str, ...] = ("inherit",) * 3
     keys: dict[str, str] = field(default_factory=DEFAULT_KEYS.copy)
-
-    def restart(self, slot):
-        override = self.overrides[slot] if slot < len(self.overrides) else "inherit"
-        return (self.mode if override == "inherit" else override) == "restart"
+    output_format: str = DEFAULT_OUTPUT_FORMAT
 
 
 def config_path():
@@ -29,10 +25,8 @@ def read_preferences():
     defaults = Preferences()
     try:
         data = json.loads(config_path().read_text(encoding="utf-8"))
-        common, overrides, keys = data["mode"], data["overrides"], data["keys"]
-        if common not in MODE_LABELS or not isinstance(overrides, list):
-            return defaults
-        if any(mode not in (*MODE_LABELS, "inherit") for mode in overrides):
+        common, keys = data["mode"], data["keys"]
+        if common not in MODE_LABELS or not isinstance(keys, dict):
             return defaults
         shortcuts = {action: parse_hotkey(keys.get(action, default))[0] for action, default in DEFAULT_KEYS.items()}
         for action, shortcut in keys.items():
@@ -41,13 +35,19 @@ def read_preferences():
         assigned = [text for text in shortcuts.values() if text]
         if len(assigned) != len(set(assigned)):
             return defaults
-        return Preferences(common, tuple(overrides), shortcuts)
+        output_format = data.get("output_format", defaults.output_format)
+        try:
+            output_format = parse_output_ratio(output_format)[0] if isinstance(output_format, str) else defaults.output_format
+        except ValueError:
+            output_format = defaults.output_format
+        return Preferences(common, shortcuts, output_format)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return defaults
 
 
 def save_preferences(preferences):
-    data = {"mode": preferences.mode, "overrides": preferences.overrides, "keys": preferences.keys}
+    data = {"mode": preferences.mode, "keys": preferences.keys,
+            "output_format": preferences.output_format}
     write_json(config_path(), data)
 
 

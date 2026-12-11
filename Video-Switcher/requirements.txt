@@ -1,5 +1,13 @@
 opencv-python==5.1.0.95
-pyvirtualcam==0.15.0
 numpy==2.5.5
 cv2-enumerate-cameras==1.4.0
 pyinstaller==6.22.3
+winrt-runtime==3.2.1
+winrt-Windows.Devices.Enumeration==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
+winrt-Windows.Graphics.Imaging==3.2.1
+winrt-Windows.Media.Capture==3.2.1
+winrt-Windows.Media.Capture.Frames==3.2.1
+winrt-Windows.Media.MediaProperties==3.2.1
+winrt-Windows.Storage.Streams==3.2.1
