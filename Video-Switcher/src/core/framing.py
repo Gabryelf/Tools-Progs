@@ -1,0 +1,144 @@
+from dataclasses import dataclass, replace
+
+import cv2
+import numpy as np
+
+WIDTH, HEIGHT = 640, 480
+MIN_ZOOM, MAX_ZOOM = 0.25, 4.0
+SHIFT, ALT = 0x0001, 0x20000
+
+
+@dataclass(frozen=True)
+class Framing:
+    zoom: float = 1.0
+    x: float = 0.0
+    y: float = 0.0
+    mirror: bool = False
+    stretch_x: float = 1.0
+    stretch_y: float = 1.0
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class Rect:
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+    @property
+    def width(self):
+        return self.right - self.left
+
+    @property
+    def height(self):
+        return self.bottom - self.top
+
+
+def frame_bounds(shape, framing):
+    height, width = shape[:2]
+    scale = min(WIDTH / width, HEIGHT / height) * framing.zoom
+    scaled_w, scaled_h = width * scale * framing.stretch_x, height * scale * framing.stretch_y
+    center_x = WIDTH * (0.5 + framing.x / 200)
+    center_y = HEIGHT * (0.5 + framing.y / 200)
+    return Rect(center_x - scaled_w / 2, center_y - scaled_h / 2,
+                center_x + scaled_w / 2, center_y + scaled_h / 2)
+
+
+def visible_bounds(bounds, crop):
+    left, top, right, bottom = crop
+    return Rect(bounds.left + bounds.width * left, bounds.top + bounds.height * top,
+                bounds.right - bounds.width * right, bounds.bottom - bounds.height * bottom)
+
+
+def render_frame(frame, framing, size, scale=1.0, origin=(0.0, 0.0)):
+    height, width = frame.shape[:2]
+    bounds = frame_bounds(frame.shape, framing)
+    crop_l, crop_t, crop_r, crop_b = framing.crop
+    left, top = round(crop_l * width), round(crop_t * height)
+    right, bottom = width - round(crop_r * width), height - round(crop_b * height)
+    frame = cv2.flip(frame, 1) if framing.mirror else frame
+    visible = frame[top:bottom, left:right]
+    if not visible.size:
+        return np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    scale_x, scale_y = bounds.width / width, bounds.height / height
+    # Align pixel centers so an untransformed frame lands exactly on the output grid.
+    matrix = np.array([
+        [scale_x * scale, 0, origin[0] + (bounds.left + scale_x * (left + 0.5)) * scale - 0.5],
+        [0, scale_y * scale, origin[1] + (bounds.top + scale_y * (top + 0.5)) * scale - 0.5],
+    ])
+    return cv2.warpAffine(visible, matrix, size, flags=cv2.INTER_LINEAR)
+
+
+def frame_output(frame, framing, _is_webcam=False):
+    return render_frame(frame, framing, (WIDTH, HEIGHT))
+
+
+def clamp(value, minimum, maximum):
+    return max(minimum, min(maximum, value))
+
+
+def center_framing(shape, framing):
+    bounds = visible_bounds(frame_bounds(shape, framing), framing.crop)
+    return replace(framing, x=framing.x + (WIDTH - bounds.left - bounds.right) / WIDTH * 100,
+                   y=framing.y + (HEIGHT - bounds.top - bounds.bottom) / HEIGHT * 100)
+
+
+def fit_framing(shape, framing, mode):
+    base = replace(framing, zoom=1.0, x=0.0, y=0.0, stretch_x=1.0, stretch_y=1.0)
+    visible = visible_bounds(frame_bounds(shape, base), base.crop)
+    sx, sy = WIDTH / visible.width, HEIGHT / visible.height
+    zoom = {"fit": min(sx, sy), "height": sy, "cover": max(sx, sy), "stretch": min(sx, sy)}[mode]
+    slider_zoom = min(zoom, MAX_ZOOM)
+    fitted = replace(base, zoom=slider_zoom, stretch_x=(sx if mode == "stretch" else zoom) / slider_zoom,
+                     stretch_y=(sy if mode == "stretch" else zoom) / slider_zoom)
+    return center_framing(shape, fitted)
+
+
+def drag_framing(framing, shape, grip, dx, dy, *, stretch=False, crop=False):
+    if grip == "move":
+        limit_x, limit_y = max(200, abs(framing.x)), max(200, abs(framing.y))
+        return replace(framing, x=clamp(framing.x + dx / WIDTH * 200, -limit_x, limit_x),
+                       y=clamp(framing.y + dy / HEIGHT * 200, -limit_y, limit_y))
+
+    bounds = frame_bounds(shape, framing)
+    left, top, right, bottom = framing.crop
+    if crop:
+        minimum = 0.08
+        if "w" in grip:
+            left = clamp(left + dx / bounds.width, 0, 1 - right - minimum)
+        if "e" in grip:
+            right = clamp(right - dx / bounds.width, 0, 1 - left - minimum)
+        if "n" in grip:
+            top = clamp(top + dy / bounds.height, 0, 1 - bottom - minimum)
+        if "s" in grip:
+            bottom = clamp(bottom - dy / bounds.height, 0, 1 - top - minimum)
+        return replace(framing, crop=(left, top, right, bottom))
+
+    visible = visible_bounds(bounds, framing.crop)
+    factor_x = 1 + (dx if "e" in grip else -dx) / visible.width if "e" in grip or "w" in grip else 1.0
+    factor_y = 1 + (dy if "s" in grip else -dy) / visible.height if "s" in grip or "n" in grip else 1.0
+    if stretch:
+        updated = replace(
+            framing,
+            stretch_x=clamp(framing.stretch_x * factor_x, 0.08, max(4.0, framing.stretch_x)),
+            stretch_y=clamp(framing.stretch_y * factor_y, 0.08, max(4.0, framing.stretch_y)),
+        )
+    else:
+        factor = factor_x if abs(factor_x - 1) > abs(factor_y - 1) else factor_y
+        updated = replace(framing, zoom=clamp(framing.zoom * factor, MIN_ZOOM, MAX_ZOOM))
+
+    resized = visible_bounds(frame_bounds(shape, updated), updated.crop)
+    if "w" in grip:
+        shift_x = visible.right - resized.right
+    elif "e" in grip:
+        shift_x = visible.left - resized.left
+    else:
+        shift_x = (visible.left + visible.right - resized.left - resized.right) / 2
+    if "n" in grip:
+        shift_y = visible.bottom - resized.bottom
+    elif "s" in grip:
+        shift_y = visible.top - resized.top
+    else:
+        shift_y = (visible.top + visible.bottom - resized.top - resized.bottom) / 2
+    return drag_framing(updated, shape, "move", shift_x, shift_y)
